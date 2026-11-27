@@ -6,7 +6,7 @@
 
 ## 2. 기술 스택
 - Frontend: Next.js (App Router), TypeScript, Tailwind CSS, Lucide React (아이콘)
-- Backend / DB: 초기 프로토타입은 로컬 스토리지(LocalStorage)로 즉시 동작하게 구현 후, 추후 Supabase(DB + 이미지 스토리지)로 확장
+- Backend / DB: Next.js API Route(`/api/academy`)를 통해 서버 로컬 JSON 파일(`data/academy.json`, `ACADEMY_DATA_FILE` 환경변수로 경로 지정 가능)에 저장하여 집 PC/NAS 환경에서 기기 간 데이터 공유 (추후 필요 시 Supabase DB + 이미지 스토리지로 확장)
 
 ## 3. 핵심 기능 명세
 1. **학원 일정 관리 (시간표 & 캘린더)**

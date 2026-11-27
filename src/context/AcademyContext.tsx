@@ -1,13 +1,15 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useSyncExternalStore } from "react";
-import { formatLocalDateKey } from "@/data/sampleData";
-import {
-  generateId,
-  loadAcademyData,
-  resetAcademyData,
-  saveAcademyData,
-} from "@/lib/storage";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { createInitialSampleData, formatLocalDateKey } from "@/data/sampleData";
+import { generateId } from "@/lib/storage";
 import type {
   AcademyAppData,
   AcademyScheduleItem,
@@ -18,10 +20,14 @@ import type {
   WrongAnswerNote,
 } from "@/types/academy";
 
+export type SyncStatus = "loading" | "synced" | "saving" | "error";
+
 interface AcademyContextValue {
   data: AcademyAppData | null;
+  syncStatus: SyncStatus;
   storageError: string | null;
   clearStorageError: () => void;
+  refreshFromServer: () => Promise<void>;
   updateProfile: (profile: ChildProfile) => void;
   addSchedule: (item: Omit<AcademyScheduleItem, "id">) => void;
   updateSchedule: (id: string, item: Omit<AcademyScheduleItem, "id">) => void;
@@ -49,68 +55,6 @@ interface AcademyContextValue {
 
 const AcademyContext = createContext<AcademyContextValue | null>(null);
 
-let cachedData: AcademyAppData | null = null;
-let cachedStorageError: string | null = null;
-const listeners = new Set<() => void>();
-
-function emitChange() {
-  listeners.forEach((listener) => listener());
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  if (typeof window !== "undefined") {
-    const handleStorage = () => {
-      cachedData = loadAcademyData();
-      listener();
-    };
-    window.addEventListener("storage", handleStorage);
-    return () => {
-      listeners.delete(listener);
-      window.removeEventListener("storage", handleStorage);
-    };
-  }
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-function getSnapshot(): AcademyAppData | null {
-  if (typeof window === "undefined") return null;
-  if (!cachedData) {
-    cachedData = loadAcademyData();
-  }
-  return cachedData;
-}
-
-function getServerSnapshot(): AcademyAppData | null {
-  return null;
-}
-
-function subscribeError(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-function getErrorSnapshot(): string | null {
-  return cachedStorageError;
-}
-
-function getServerErrorSnapshot(): string | null {
-  return null;
-}
-
-function commitData(updater: (prev: AcademyAppData) => AcademyAppData) {
-  const current = getSnapshot() ?? loadAcademyData();
-  const next = updater(current);
-  cachedData = next;
-  const saved = saveAcademyData(next);
-  cachedStorageError = saved
-    ? null
-    : "브라우저 저장 공간이 부족하여 일부 변경 사항을 저장하지 못했습니다. 큰 사진 파일 크기를 줄여 주세요.";
-  emitChange();
-}
-
 function formatNowHHMM(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, "0")}:${String(
@@ -119,45 +63,157 @@ function formatNowHHMM(): string {
 }
 
 export function AcademyProvider({ children }: { children: React.ReactNode }) {
-  const data = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-  const storageError = useSyncExternalStore(
-    subscribeError,
-    getErrorSnapshot,
-    getServerErrorSnapshot
+  const [data, setData] = useState<AcademyAppData | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("loading");
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  const latestDataRef = useRef<AcademyAppData | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = useRef(0);
+
+  const loadFromServer = useCallback(async () => {
+    try {
+      await saveChainRef.current;
+      const res = await fetch("/api/academy", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const serverData = (await res.json()) as AcademyAppData;
+      // Avoid overwriting optimistic state if a save started while fetching
+      if (pendingSavesRef.current === 0) {
+        latestDataRef.current = serverData;
+        setData(serverData);
+      }
+      setSyncStatus("synced");
+      setStorageError(null);
+    } catch {
+      setSyncStatus("error");
+      setStorageError(
+        "서버 데이터 파일(data/academy.json)을 불러오지 못했습니다. 서버 연결을 확인해 주세요."
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      try {
+        const res = await fetch("/api/academy", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const serverData = (await res.json()) as AcademyAppData;
+        if (!active) return;
+        latestDataRef.current = serverData;
+        setData(serverData);
+        setSyncStatus("synced");
+        setStorageError(null);
+      } catch {
+        if (!active) return;
+        setSyncStatus("error");
+        setStorageError(
+          "서버 데이터 파일(data/academy.json)을 불러오지 못했습니다. 서버 연결을 확인해 주세요."
+        );
+      }
+    };
+    void init();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && pendingSavesRef.current === 0) {
+        void loadFromServer();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [loadFromServer]);
+
+  const commitData = useCallback(
+    (updater: (prev: AcademyAppData) => AcademyAppData) => {
+      const base = latestDataRef.current ?? createInitialSampleData();
+      const next = updater(base);
+      latestDataRef.current = next;
+      setData(next);
+      setSyncStatus("saving");
+      setStorageError(null);
+
+      pendingSavesRef.current += 1;
+      saveChainRef.current = saveChainRef.current
+        .then(async () => {
+          const res = await fetch("/api/academy", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(next),
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+        })
+        .then(() => {
+          pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+          if (pendingSavesRef.current === 0) {
+            setSyncStatus("synced");
+            setStorageError(null);
+          }
+        })
+        .catch(() => {
+          pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+          setSyncStatus("error");
+          setStorageError(
+            "서버 데이터 파일(data/academy.json)에 저장하지 못했습니다. 서버 상태를 확인해 주세요."
+          );
+        });
+    },
+    []
   );
 
   const clearStorageError = useCallback(() => {
-    cachedStorageError = null;
-    emitChange();
+    setStorageError(null);
   }, []);
 
-  const updateProfile = useCallback((profile: ChildProfile) => {
-    commitData((prev) => ({ ...prev, profile }));
-  }, []);
+  const refreshFromServer = useCallback(async () => {
+    setSyncStatus("loading");
+    await loadFromServer();
+  }, [loadFromServer]);
 
-  const addSchedule = useCallback((item: Omit<AcademyScheduleItem, "id">) => {
-    commitData((prev) => ({
-      ...prev,
-      schedules: [...prev.schedules, { ...item, id: generateId("sch") }],
-    }));
-  }, []);
+  const updateProfile = useCallback(
+    (profile: ChildProfile) => {
+      commitData((prev) => ({ ...prev, profile }));
+    },
+    [commitData]
+  );
+
+  const addSchedule = useCallback(
+    (item: Omit<AcademyScheduleItem, "id">) => {
+      commitData((prev) => ({
+        ...prev,
+        schedules: [...prev.schedules, { ...item, id: generateId("sch") }],
+      }));
+    },
+    [commitData]
+  );
 
   const updateSchedule = useCallback(
     (id: string, item: Omit<AcademyScheduleItem, "id">) => {
       commitData((prev) => ({
         ...prev,
-        schedules: prev.schedules.map((s) => (s.id === id ? { ...item, id } : s)),
+        schedules: prev.schedules.map((s) =>
+          s.id === id ? { ...item, id } : s
+        ),
       }));
     },
-    []
+    [commitData]
   );
 
-  const deleteSchedule = useCallback((id: string) => {
-    commitData((prev) => ({
-      ...prev,
-      schedules: prev.schedules.filter((s) => s.id !== id),
-    }));
-  }, []);
+  const deleteSchedule = useCallback(
+    (id: string) => {
+      commitData((prev) => ({
+        ...prev,
+        schedules: prev.schedules.filter((s) => s.id !== id),
+      }));
+    },
+    [commitData]
+  );
 
   const toggleAttendance = useCallback(
     (dateKey: string, scheduleId: string, field: "attended" | "dismissed") => {
@@ -203,7 +259,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    []
+    [commitData]
   );
 
   const addProgress = useCallback(
@@ -217,7 +273,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
         ],
       }));
     },
-    []
+    [commitData]
   );
 
   const updateProgress = useCallback(
@@ -230,22 +286,28 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
         ),
       }));
     },
-    []
+    [commitData]
   );
 
-  const deleteProgress = useCallback((id: string) => {
-    commitData((prev) => ({
-      ...prev,
-      progressList: prev.progressList.filter((p) => p.id !== id),
-    }));
-  }, []);
+  const deleteProgress = useCallback(
+    (id: string) => {
+      commitData((prev) => ({
+        ...prev,
+        progressList: prev.progressList.filter((p) => p.id !== id),
+      }));
+    },
+    [commitData]
+  );
 
-  const addWrongNote = useCallback((item: Omit<WrongAnswerNote, "id">) => {
-    commitData((prev) => ({
-      ...prev,
-      wrongNotes: [{ ...item, id: generateId("wn") }, ...prev.wrongNotes],
-    }));
-  }, []);
+  const addWrongNote = useCallback(
+    (item: Omit<WrongAnswerNote, "id">) => {
+      commitData((prev) => ({
+        ...prev,
+        wrongNotes: [{ ...item, id: generateId("wn") }, ...prev.wrongNotes],
+      }));
+    },
+    [commitData]
+  );
 
   const updateWrongNote = useCallback(
     (id: string, item: Partial<Omit<WrongAnswerNote, "id">>) => {
@@ -256,7 +318,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
         ),
       }));
     },
-    []
+    [commitData]
   );
 
   const cycleWrongNoteStatus = useCallback(
@@ -268,28 +330,31 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
         ),
       }));
     },
-    []
+    [commitData]
   );
 
-  const deleteWrongNote = useCallback((id: string) => {
-    commitData((prev) => ({
-      ...prev,
-      wrongNotes: prev.wrongNotes.filter((n) => n.id !== id),
-    }));
-  }, []);
+  const deleteWrongNote = useCallback(
+    (id: string) => {
+      commitData((prev) => ({
+        ...prev,
+        wrongNotes: prev.wrongNotes.filter((n) => n.id !== id),
+      }));
+    },
+    [commitData]
+  );
 
   const resetAllData = useCallback(() => {
-    cachedData = resetAcademyData();
-    cachedStorageError = null;
-    emitChange();
-  }, []);
+    commitData(() => createInitialSampleData());
+  }, [commitData]);
 
   return (
     <AcademyContext.Provider
       value={{
         data,
+        syncStatus,
         storageError,
         clearStorageError,
+        refreshFromServer,
         updateProfile,
         addSchedule,
         updateSchedule,
